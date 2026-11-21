@@ -37,11 +37,54 @@ docker compose up --build
 | POST | `/query/error` | 报错查询：`autocommit` 单语句报错；`transaction` 在 `BEGIN` 后报错，故意留下失败事务 |
 | GET | `/pool/stats` | 连接池指标：`in_use`（在用数）、`waiting`（等待数）、`idle`、`cleaning`、`opened_connections` 及各类计数器 |
 | POST | `/demo/burst` | 后台并发发起 n 个慢查询，便于在 `/pool/stats` 观察排队 |
+| POST | `/items/vacuum` | 常规 `VACUUM (VERBOSE) items` 并等待完成：返回本次已移除 / 暂不能移除的行版本数；清理期间的重复请求返回 `202`“正在清理”；清理失败返回 `500` 及原因 |
+| GET | `/items/vacuum` | 最近一次清理的状态与结果（`idle`/`running`/`done`/`failed`）；有版本暂不能移除时按本次回收边界列出仍能核实的本库候选会话 |
 
 查询类接口的请求体都支持 `acquire_timeout` / `query_timeout`（秒，`null` 表示不限）。
 
 响应码约定：`200` 成功；`503` 等连接超时；`504` 查询执行超时；
 `400` SQL 错误；`502` 连接级故障（如后端被杀）；`499` 客户端中途断开。
+
+## items 常规清理（VACUUM）
+
+商品反复改价会产生大量旧行版本。`POST /items/vacuum` 用**独立维护连接**
+执行 `VACUUM (VERBOSE) items`（不占用只读查询连接池，清理期间原有只读
+查询照常可用），从 VERBOSE 汇总中解析并返回：
+
+- `removed_row_versions` / `nonremovable_row_versions`：本次**已移除** /
+  **暂不能移除**的行版本数（解析不到统计时 `stats_error` 给出原因）；
+- `reclaim_boundary`：本次**回收边界**（VACUUM 实际使用的最老 xmin，
+  即 VERBOSE 里的 removable cutoff）；
+- `nonremovable_row_versions > 0` 时，`candidates` 按本次回收边界列出
+  **仍能核实的本库候选会话**：`pid`、`xact_start`（事务开始时间）、
+  `backend_xmin`、`pins_reclaim_boundary`（是否正是顶住边界的会话）等。
+  候选在**每次查询时重新核实**：会话结束或换了事务的候选会被移出；
+  一个都核实不到时 `candidates_note` 显示“原因待查”，并附
+  `non_session_pinners`（复制槽 / 预备事务数量）作为排查线索。
+
+同一时刻只跑一轮清理：清理期间重复 `POST` 返回 `202`“正在清理”，
+`GET` 显示 `running`；`POST` 的客户端中途断开不会取消已开始的清理，
+结果可随后用 `GET` 查询。常规清理默认带节流（`VACUUM_COST_DELAY_MS`，
+compose 里设为 50ms，`VACUUM_COST_LIMIT` 默认 200），降低对在线查询的
+IO 冲击；设为 `0` 即不节流。
+
+注意：`db/init.sql` 对 items 关闭了 autovacuum（演示手工清理），
+生产环境请勿照搬。
+
+### 在 /docs 里演示“旧版本为什么还留着”
+
+1. 反复改价制造旧行版本：
+   `psql ... -c "UPDATE items SET price = price + 1"`（多执行几次）。
+2. 打开一个持有旧快照的会话（模拟忘记提交的长事务）：
+   `BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM items;`
+   保持不关。
+3. 再改几轮价，然后 `POST /items/vacuum`：`nonremovable_row_versions`
+   大于 0，`candidates` 里能看到这个会话的 `pid` 和 `xact_start`，
+   且 `pins_reclaim_boundary=true`——旧版本就是被它顶住的。
+4. 在该会话里 `COMMIT` 并开新事务，再 `GET /items/vacuum`：旧候选
+   被移出，显示“原因待查”。
+5. 结束该会话后再 `POST /items/vacuum`：`nonremovable_row_versions`
+   归零，旧版本被回收。
 
 ## 在 /docs 里演示
 
@@ -73,6 +116,19 @@ python tests/selftest.py
 以及取消与归还交错的压力测试（全程校验
 `idle + in_use + cleaning == size` 且 `opened_connections <= size`）。
 
+items 常规清理的端到端自测（需要数据库连接，默认
+`PGDSN=postgresql://app:app@127.0.0.1:5432/demo`）：
+
+```bash
+python tests/vacuum_selftest.py
+```
+
+覆盖：旧快照期间改价积累旧行版本 → 清理返回“已移除 / 暂不能移除”
+计数与回收边界 → 候选会话（PID + 事务开始时间）顶住边界 → 换事务后
+候选移出并显示“原因待查” → 清理失败（后端被终止）返回原因 →
+释放快照后再清理，旧版本全部回收；同时验证清理期间重复请求返回
+`202`“正在清理”、只读查询照常可用，以及 VERBOSE 统计解析的单元检查。
+
 ## 关键设计
 
 - **槽位模型**：池大小固定，每条连接处于 `idle / in_use / cleaning`
@@ -99,3 +155,12 @@ python tests/selftest.py
   总连接数 = 副本数 × `POOL_SIZE`，需要值班员按此规划。
 - 活性验证只在“借出时”进行；验证通过与实际执行之间的极短窗口内
   连接仍可能失效（此时该请求报错、连接被更换，属正常兜底路径）。
+- 清理统计解析自 `VACUUM (VERBOSE)` 的英文 INFO 消息；若服务器
+  `lc_messages` 本地化导致格式变化，会走“拿不到本次统计”分支并返回
+  原因（`stats_error`），不会误报数字。
+- 回收边界与候选会话按“本库”口径（`pg_stat_activity` 当前库 + 复制槽
+  xmin + 本库预备事务）；xid 比较按 bigint 直比，未处理 32 位回卷
+  （演示场景无影响）。候选会话只列本库会话；边界被复制槽或预备事务
+  顶住时以 `non_session_pinners` 给出线索。
+- 候选会话在清理开始前快照；清理期间新出现的会话不补入当次结果，
+  下次清理会重新记录。

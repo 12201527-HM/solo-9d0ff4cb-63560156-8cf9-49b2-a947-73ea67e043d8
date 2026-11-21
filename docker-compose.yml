@@ -24,6 +24,9 @@ services:
       PGUSER: app
       PGPASSWORD: app
       POOL_SIZE: "4"
+      # 常规 VACUUM 的节流（毫秒）：降低清理对在线查询的 IO 冲击，
+      # 也让“正在清理”状态可观察；生产可按需调小或设为 0。
+      VACUUM_COST_DELAY_MS: "50"
     depends_on:
       db:
         condition: service_healthy

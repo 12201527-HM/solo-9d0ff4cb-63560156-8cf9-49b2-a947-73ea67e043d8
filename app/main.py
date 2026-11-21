@@ -21,6 +21,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from pool import AcquireTimeoutError, AsyncPool, PoolClosedError, PoolConfig
+from vacuum import VacuumManager
 
 logging.basicConfig(
     level=logging.INFO,
@@ -81,28 +82,39 @@ class Burst(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    dsn = dict(
+        host=os.environ.get("PGHOST", "localhost"),
+        port=int(os.environ.get("PGPORT", "5432")),
+        dbname=os.environ.get("PGDATABASE", "demo"),
+        user=os.environ.get("PGUSER", "app"),
+        password=os.environ.get("PGPASSWORD", "app"),
+    )
     pool = AsyncPool(PoolConfig(
         size=int(os.environ.get("POOL_SIZE", "4")),
-        dsn=dict(
-            host=os.environ.get("PGHOST", "localhost"),
-            port=int(os.environ.get("PGPORT", "5432")),
-            dbname=os.environ.get("PGDATABASE", "demo"),
-            user=os.environ.get("PGUSER", "app"),
-            password=os.environ.get("PGPASSWORD", "app"),
-        ),
+        dsn=dsn,
     ))
     await pool.start()
     app.state.pool = pool
+    # items 常规清理：独立维护连接，不占只读查询连接池
+    app.state.vacuum = VacuumManager(
+        dsn=dsn,
+        cost_delay_ms=int(os.environ.get("VACUUM_COST_DELAY_MS", "0")),
+        cost_limit=int(os.environ.get("VACUUM_COST_LIMIT", "200")),
+    )
     logger.info("pool ready: %s", await pool.stats())
     yield
+    await app.state.vacuum.close()
     await pool.close()
 
 
 app = FastAPI(
-    title="只读查询 API（带守护的连接池）",
+    title="只读查询 API（带守护的连接池）+ items 常规清理",
     description=(
         "多个应用共享有限的 PostgreSQL 连接。支持普通 / 延时 / 报错查询，"
         "可在 /pool/stats 查看连接池在用数、等待数等指标。"
+        "另提供 items 的常规 VACUUM 入口（POST /items/vacuum）与结果查询"
+        "（GET /items/vacuum）：返回本次已移除 / 暂不能移除的行版本数，"
+        "并在有版本暂不能移除时按本次回收边界列出仍能核实的本库候选会话。"
     ),
     lifespan=lifespan,
 )
@@ -265,6 +277,69 @@ async def query_error(request: Request, opts: ErrorQuery | None = None):
 @app.get("/pool/stats", summary="连接池指标（在用数、等待数等）")
 async def pool_stats(request: Request):
     return await request.app.state.pool.stats()
+
+
+# ---------------------------------------------------------------- items 常规清理
+
+@app.post(
+    "/items/vacuum",
+    tags=["maintenance"],
+    summary="常规 VACUUM items（回收旧行版本）",
+    responses={
+        202: {"description": "正在清理：已有清理在进行，本次请求未重复执行"},
+        500: {"description": "清理失败，detail 给出原因"},
+    },
+)
+async def items_vacuum(request: Request):
+    """对 items 执行一次 `VACUUM (VERBOSE)` 并等待完成，返回：
+
+    - `removed_row_versions` / `nonremovable_row_versions`：本次已移除 /
+      暂不能移除的行版本数（拿不到统计时 `stats_error` 给出原因）；
+    - `reclaim_boundary`：本次回收边界（VACUUM 实际使用的最老 xmin）；
+    - **`nonremovable_row_versions` > 0 时**：`candidates` 按本次回收边界
+      列出仍能核实的本库候选会话（PID、事务开始时间、backend_xmin）；
+      会话结束或换了事务的候选不出现在结果里；找不到可核实的会话时
+      `candidates_note` 显示“原因待查”。
+
+    清理在独立维护连接上执行，原有只读查询照常可用；清理期间的重复
+    请求返回 202“正在清理”。客户端中途断开不会取消已开始的清理，
+    结果可经 GET /items/vacuum 查询。
+    """
+    mgr: VacuumManager = request.app.state.vacuum
+    started, task = await mgr.start()
+    if not started:
+        snap = await mgr.snapshot()
+        snap["detail"] = "正在清理：已有清理在进行，本次请求未重复执行"
+        return JSONResponse(snap, status_code=202)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # 客户端中途断开：清理在后台继续完成，结果可经 GET 查询
+        raise
+    snap = await mgr.snapshot()
+    if snap["status"] == "failed":
+        return JSONResponse(
+            {"error": "vacuum_failed", "detail": snap["error"],
+             "run_id": snap["run_id"]},
+            status_code=500)
+    return snap
+
+
+@app.get(
+    "/items/vacuum",
+    tags=["maintenance"],
+    summary="最近一次 items 清理的状态与结果",
+)
+async def items_vacuum_status(request: Request):
+    """返回最近一次清理的状态与结果：
+
+    - `running`：正在清理；
+    - `done`：含本次已移除 / 暂不能移除的行版本数、回收边界、候选会话
+      （每次查询时重新核实，会话结束或换了事务的候选会被移出）；
+    - `failed`：`error` 给出清理失败原因；
+    - `idle`：尚未执行过清理。
+    """
+    return await request.app.state.vacuum.snapshot()
 
 
 @app.post("/demo/burst", summary="演示：并发打满连接池，观察排队")
